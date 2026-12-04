@@ -1,4 +1,7 @@
 """通过 Flask 测试客户端走通两个指定情景：领单减仓、终结回报先到。"""
+import re
+import threading
+
 import pytest
 
 from app import app, engine
@@ -20,6 +23,102 @@ def post(client, path, data):
     r = client.post(path, data=data, follow_redirects=True)
     assert r.status_code == 200
     return r.get_data(as_text=True)
+
+
+def _positions(html):
+    """从首页抽出 (核定仓位, 差额, 能否发下一单) 三个展示值。"""
+    pos = re.search(r"跟单核定仓位.*?<div class=\"v[^>]*\">([^<]+)</div>", html, re.S)
+    diff = re.search(r"差额（目标−仓位）.*?<div class=\"v[^>]*\">([^<]+)</div>", html, re.S)
+    can = re.search(r"能否发下一单.*?<div class=\"v\">([^<]+)</div>", html, re.S)
+    return (pos.group(1).strip(), diff.group(1).strip(), can.group(1).strip())
+
+
+def test_index_shows_one_consistent_ledger(client):
+    """首页的仓位、差额、能否发单始终来自同一时点快照，不出现字段互斥。"""
+    post(client, "/ratio", {"ratio": "1"})
+    post(client, "/lead", {"side": "buy", "lots": "6"})
+    post(client, "/order", {"order_id": "", "side": "buy", "qty": "6"})
+    post(client, "/fills", {"order_id": "F001", "lines": "T1 2"})
+    html = client.get("/").get_data(as_text=True)
+    pos, diff, can = _positions(html)
+    assert pos == "2 手" and diff == "4 手" and can == "否"
+    post(client, "/terminal", {"order_id": "F001", "final_cum": "2"})
+    html = client.get("/").get_data(as_text=True)
+    pos, diff, can = _positions(html)
+    assert pos == "2 手" and diff == "4 手" and can == "能"
+
+
+def test_fills_conflict_with_terminal_rejected_over_http(client):
+    """终结先入账后，超过终结累计的迟到明细整笔退回，原样重送不重复计仓。"""
+    post(client, "/ratio", {"ratio": "1"})
+    post(client, "/lead", {"side": "buy", "lots": "6"})
+    post(client, "/order", {"order_id": "", "side": "buy", "qty": "6"})
+    post(client, "/terminal", {"order_id": "F001", "final_cum": "4"})
+    html = post(client, "/fills", {"order_id": "F001", "lines": "T1 3\nT2 2"})
+    assert "已退回" in html and "终结累计" in html
+    html = post(client, "/fills", {"order_id": "F001", "lines": "T1 3"})
+    assert "回报已入账" in html
+    html = post(client, "/fills", {"order_id": "F001", "lines": "T1 3"})
+    assert "重送去重 1 笔" in html
+    html = client.get("/").get_data(as_text=True)
+    pos, diff, _ = _positions(html)
+    assert pos == "4 手" and diff == "2 手"
+
+
+def test_terminal_less_than_recorded_details_rejected_over_http(client):
+    post(client, "/ratio", {"ratio": "1"})
+    post(client, "/lead", {"side": "buy", "lots": "6"})
+    post(client, "/order", {"order_id": "", "side": "buy", "qty": "6"})
+    post(client, "/fills", {"order_id": "F001", "lines": "T1 2\nT2 3"})
+    html = post(client, "/terminal", {"order_id": "F001", "final_cum": "4"})
+    assert "已退回" in html and "少于已录明细" in html
+    html = client.get("/").get_data(as_text=True)
+    assert _positions(html)[0] == "5 手"          # 未终结，仓位仍按已录明细
+    html = post(client, "/terminal", {"order_id": "F001", "final_cum": "5"})
+    assert "终结回报已入账" in html
+
+
+def test_concurrent_terminal_while_details_reviewed(client):
+    """一个窗口逐笔核对大批明细时，另一窗口仍能查账、并为当前委托录终结回报。"""
+    post(client, "/ratio", {"ratio": "1"})
+    post(client, "/lead", {"side": "buy", "lots": "40"})
+    post(client, "/order", {"order_id": "", "side": "buy", "qty": "40"})
+    errors = []
+    detail_lines = "\n".join(f"D{i} 1" for i in range(1, 31))   # 30 笔，共 30 手
+
+    def reviewer():
+        # 每个线程用自己的客户端，模拟另一个浏览器窗口
+        c = app.test_client()
+        try:
+            for _ in range(5):
+                r = c.get("/")
+                assert r.status_code == 200
+                assert "单股离线跟单" in r.get_data(as_text=True)
+            post(c, "/fills", {"order_id": "F001", "lines": detail_lines})
+        except Exception as e:  # pragma: no cover
+            errors.append(e)
+
+    def terminalist():
+        c = app.test_client()
+        try:
+            post(c, "/terminal", {"order_id": "F001", "final_cum": "35"})
+        except Exception as e:  # pragma: no cover
+            errors.append(e)
+
+    threads = [threading.Thread(target=reviewer),
+               threading.Thread(target=terminalist)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not errors
+    html = client.get("/").get_data(as_text=True)
+    assert _positions(html)[0] == "35 手"          # 按终结累计
+    assert "缺 5 手" in html                       # 明细未齐可见
+    html = post(client, "/fills", {"order_id": "F001", "lines": "D31 5"})
+    assert "回报已入账" in html
+    assert engine.missing_details() == {}
+    assert engine.position() == 35
 
 
 def test_index_ok(client):
