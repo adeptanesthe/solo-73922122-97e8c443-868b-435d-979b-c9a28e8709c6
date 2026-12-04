@@ -1,0 +1,258 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>单股离线跟单</title>
+<style>
+  :root { --bd:#d0d7de; --bg:#f6f8fa; --warn:#fff8c5; --warn-bd:#d4a72c;
+          --err:#ffebe9; --err-bd:#cf222e; --ok:#dafbe1; --ok-bd:#1a7f37; }
+  * { box-sizing: border-box; }
+  body { font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+         margin: 0; background: var(--bg); color: #1f2328; font-size: 14px; }
+  header { background: #0a3069; color: #fff; padding: 10px 20px; }
+  header h1 { margin: 0; font-size: 18px; }
+  header small { opacity: .8; }
+  main { max-width: 1080px; margin: 16px auto; padding: 0 16px 40px; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit,minmax(150px,1fr)); gap: 8px; }
+  .stat { background: #fff; border: 1px solid var(--bd); border-radius: 8px; padding: 8px 12px; }
+  .stat .k { color: #656d76; font-size: 12px; }
+  .stat .v { font-size: 22px; font-weight: 600; }
+  .banner { border-radius: 8px; padding: 10px 14px; margin-top: 10px; }
+  .warn { background: var(--warn); border: 1px solid var(--warn-bd); }
+  .info { background: #ddf4ff; border: 1px solid #54aeff; }
+  .flash { border-radius: 8px; padding: 8px 12px; margin-top: 10px; }
+  .flash.ok { background: var(--ok); border: 1px solid var(--ok-bd); }
+  .flash.error { background: var(--err); border: 1px solid var(--err-bd); }
+  section { background: #fff; border: 1px solid var(--bd); border-radius: 8px;
+            padding: 12px 16px; margin-top: 14px; }
+  h2 { font-size: 15px; margin: 0 0 10px; }
+  .forms { display: grid; grid-template-columns: repeat(auto-fit,minmax(300px,1fr)); gap: 12px; }
+  fieldset { border: 1px solid var(--bd); border-radius: 8px; padding: 10px 12px; }
+  legend { font-weight: 600; padding: 0 4px; }
+  label { display: inline-block; margin: 4px 6px 4px 0; }
+  input, select, textarea { font: inherit; padding: 4px 6px; border: 1px solid var(--bd);
+                            border-radius: 6px; }
+  input[type=number], input[type=text] { width: 110px; }
+  textarea { width: 100%; height: 64px; font-family: ui-monospace, monospace; }
+  button { font: inherit; padding: 5px 14px; border-radius: 6px; border: 1px solid #1f6feb;
+           background: #1f6feb; color: #fff; cursor: pointer; }
+  button.ghost { background: #fff; color: #1f6feb; }
+  button.danger { background: #fff; color: #cf222e; border-color: #cf222e; }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  table { border-collapse: collapse; width: 100%; }
+  th, td { border: 1px solid var(--bd); padding: 5px 8px; text-align: left; }
+  th { background: var(--bg); }
+  .muted { color: #656d76; }
+  .mono { font-family: ui-monospace, monospace; }
+  .neg { color: #cf222e; } .pos { color: #1a7f37; }
+  ol.log { padding-left: 20px; } ol.log li { margin: 2px 0; }
+  .hint { font-size: 12px; color: #656d76; margin-top: 6px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>单股离线跟单 <small>两户空仓起步 · 只做多 · 目标 = ⌊领单净持仓 × 比例⌋</small></h1>
+</header>
+<main>
+
+{% with msgs = get_flashed_messages(with_categories=true) %}
+  {% for cat, m in msgs %}<div class="flash {{ cat }}">{{ m }}</div>{% endfor %}
+{% endwith %}
+
+<div class="cards" style="margin-top:12px">
+  <div class="stat"><div class="k">跟单比例</div><div class="v">{{ s.ratio }}</div></div>
+  <div class="stat"><div class="k">领单净持仓</div><div class="v">{{ s.lead_net }} 手</div></div>
+  <div class="stat"><div class="k">跟单目标</div><div class="v">{{ s.target }} 手</div></div>
+  <div class="stat"><div class="k">跟单核定仓位</div><div class="v">{{ s.position }} 手</div></div>
+  <div class="stat"><div class="k">差额（目标−仓位）</div>
+    <div class="v {{ 'pos' if s.diff > 0 else ('neg' if s.diff < 0) }}">{{ s.diff }} 手</div></div>
+  <div class="stat"><div class="k">能否发下一单</div>
+    <div class="v">{{ '能' if s.can_place else '否' }}</div>
+    {% if not s.can_place %}<div class="muted">前单 {{ s.blocked_by }} 未终结</div>{% endif %}
+  </div>
+</div>
+
+<section>
+  <b>下一步：</b>{{ s.next_step }}
+  {% if s.missing %}
+    <div class="muted">明细未齐：
+      {% for oid, n in s.missing.items() %}委托 {{ oid }} 缺 {{ n }} 手{{ "；" if not loop.last }}{% endfor %}
+      （仓位已按终结累计计入，可发下一单）
+    </div>
+  {% endif %}
+</section>
+
+{% if s.overshoot %}
+<div class="banner warn">⚠ 委托 {{ s.overshoot.order_id }} 余单 {{ s.overshoot.remaining }} 手
+  若全部成交将到 {{ s.overshoot.projected }} 手，越过当前目标 {{ s.overshoot.target }} 手，
+  <b>建议申请撤余</b>。</div>
+{% endif %}
+
+{% if s.active %}
+<section>
+  <h2>当前活动委托（未收到终结回报，不能再发一单）</h2>
+  {% set o = s.active %}
+  <table>
+    <tr><th>委托号</th><th>方向</th><th>委托量</th><th>已录明细</th><th>剩余</th><th>状态</th><th>操作</th></tr>
+    <tr>
+      <td class="mono">{{ o.order_id }}</td>
+      <td>{{ s.SIDE_CN[o.side] }}</td>
+      <td>{{ o.qty }} 手</td>
+      <td>{{ o.filled }} 手</td>
+      <td>{{ o.qty - o.filled }} 手</td>
+      <td>{{ s.STATUS_CN[o.status] }}</td>
+      <td>
+        {% if o.status == 'OPEN' %}
+        <form method="post" action="{{ url_for('request_cancel') }}" style="display:inline">
+          <input type="hidden" name="order_id" value="{{ o.order_id }}">
+          <button class="danger" type="submit">申请撤余</button>
+        </form>
+        {% else %}<span class="muted">已申请撤余，等待终结回报</span>{% endif %}
+      </td>
+    </tr>
+  </table>
+</section>
+{% endif %}
+
+<section>
+  <h2>操作</h2>
+  <div class="forms">
+    <fieldset><legend>跟单比例</legend>
+      <form method="post" action="{{ url_for('set_ratio') }}">
+        <label>比例 <input type="text" name="ratio" value="{{ s.ratio }}"></label>
+        <button type="submit">更新</button>
+        <div class="hint">目标 = ⌊领单净持仓 × 比例⌋，向下取整到手</div>
+      </form>
+    </fieldset>
+
+    <fieldset><legend>录入领单合成成交</legend>
+      <form method="post" action="{{ url_for('add_lead') }}">
+        <label>方向
+          <select name="side"><option value="buy">买入</option><option value="sell">卖出</option></select>
+        </label>
+        <label>手数 <input type="number" name="lots" min="1" step="1" required></label>
+        <button type="submit">录入</button>
+        <div class="hint">只做多：卖出不得超过领单净持仓</div>
+      </form>
+    </fieldset>
+
+    <fieldset><legend>发跟单委托</legend>
+      {% if s.suggest %}
+      <form method="post" action="{{ url_for('place_order') }}">
+        <label>委托号 <input type="text" name="order_id" placeholder="{{ s.suggest.order_id }}（留空自动）"></label>
+        <label>方向
+          <select name="side">
+            <option value="{{ s.suggest.side }}" selected>{{ s.SIDE_CN[s.suggest.side] }}</option>
+            <option value="{{ 'sell' if s.suggest.side == 'buy' else 'buy' }}">
+              {{ s.SIDE_CN['sell' if s.suggest.side == 'buy' else 'buy'] }}</option>
+          </select>
+        </label>
+        <label>手数 <input type="number" name="qty" value="{{ s.suggest.qty }}" min="1" step="1" required></label>
+        <button type="submit">发单</button>
+        <div class="hint">按报单时目标与核定仓位之差下单：{{ s.SIDE_CN[s.suggest.side] }} {{ s.suggest.qty }} 手</div>
+      </form>
+      {% else %}
+        <span class="muted">
+          {% if not s.can_place %}前单 {{ s.blocked_by }} 未收到终结回报，不能再发一单。
+          {% else %}目标与核定仓位一致，无需下单。{% endif %}
+        </span>
+      {% endif %}
+    </fieldset>
+
+    <fieldset><legend>录入分笔成交回报（按委托号 + 成交号）</legend>
+      {% if s.orders %}
+      <form method="post" action="{{ url_for('apply_fills') }}">
+        <label>委托号
+          <select name="order_id">
+            {% for o in s.orders %}<option value="{{ o.order_id }}">{{ o.order_id }}（{{ s.STATUS_CN[o.status] }}）</option>{% endfor %}
+          </select>
+        </label>
+        <textarea name="lines" placeholder="每行一笔：成交号 手数&#10;T003 1&#10;T004 2"></textarea>
+        <button type="submit">录入回报</button>
+        <div class="hint">整笔校验：任一明细与委托量或先前回报矛盾则整笔退回；重送按成交号去重</div>
+      </form>
+      {% else %}<span class="muted">尚无委托</span>{% endif %}
+    </fieldset>
+
+    <fieldset><legend>录入终结回报</legend>
+      {% set open_orders = s.orders | selectattr('status', 'ne', 'DONE') | list %}
+      {% if open_orders %}
+      <form method="post" action="{{ url_for('apply_terminal') }}">
+        <label>委托号
+          <select name="order_id">
+            {% for o in open_orders %}<option value="{{ o.order_id }}">{{ o.order_id }}（{{ s.STATUS_CN[o.status] }}，已录 {{ o.filled }}/{{ o.qty }}）</option>{% endfor %}
+          </select>
+        </label>
+        <label>最终累计成交 <input type="number" name="final_cum" min="0" step="1" required> 手</label>
+        <button type="submit">录入终结</button>
+        <div class="hint">可早于明细到达；仓位按终结累计计入，缺明细另行提示</div>
+      </form>
+      {% else %}<span class="muted">无待终结委托</span>{% endif %}
+    </fieldset>
+
+    <fieldset><legend>环境</legend>
+      <form method="post" action="{{ url_for('reset') }}" style="display:inline"
+            onsubmit="return confirm('清空全部记录，两户回到空仓？')">
+        <button class="danger" type="submit">重置</button>
+      </form>
+      <form method="post" action="{{ url_for('sample') }}" style="display:inline">
+        <button class="ghost" type="submit">载入合成样例</button>
+      </form>
+      <div class="hint">样例含：领单减仓 → 撤余提示 → 终结回报先到 → 迟到/重送明细去重 → 矛盾回报退回</div>
+    </fieldset>
+  </div>
+</section>
+
+<section>
+  <h2>跟单委托（{{ s.orders | length }}）</h2>
+  {% if s.orders %}
+  <table>
+    <tr><th>委托号</th><th>方向</th><th>委托量</th><th>已录明细</th><th>终结累计</th>
+        <th>缺明细</th><th>状态</th><th>成交明细（成交号:手数）</th></tr>
+    {% for o in s.orders %}
+    <tr>
+      <td class="mono">{{ o.order_id }}</td>
+      <td>{{ s.SIDE_CN[o.side] }}</td>
+      <td>{{ o.qty }} 手</td>
+      <td>{{ o.filled }} 手</td>
+      <td>{{ o.final_cum ~ ' 手' if o.final_cum is not none else '—' }}</td>
+      <td>{{ o.missing ~ ' 手' if o.missing else '—' }}</td>
+      <td>{{ s.STATUS_CN[o.status] }}</td>
+      <td class="mono">
+        {% for tid, lots in o.fills.items() %}{{ tid }}:{{ lots }}{{ "；" if not loop.last }}{% else %}—{% endfor %}
+      </td>
+    </tr>
+    {% endfor %}
+  </table>
+  {% else %}<span class="muted">暂无委托</span>{% endif %}
+</section>
+
+<section>
+  <h2>领单成交记录（净持仓 {{ s.lead_net }} 手）</h2>
+  {% if s.lead_fills %}
+  <table>
+    <tr><th>#</th><th>方向</th><th>手数</th><th></th></tr>
+    {% for f in s.lead_fills %}
+    <tr>
+      <td>{{ f.seq }}</td><td>{{ s.SIDE_CN[f.side] }}</td><td>{{ f.lots }} 手</td>
+      <td>
+        <form method="post" action="{{ url_for('del_lead') }}" style="display:inline">
+          <input type="hidden" name="seq" value="{{ f.seq }}">
+          <button class="ghost" type="submit">删除</button>
+        </form>
+      </td>
+    </tr>
+    {% endfor %}
+  </table>
+  {% else %}<span class="muted">暂无记录</span>{% endif %}
+</section>
+
+<section>
+  <h2>事件日志</h2>
+  {% if s.log %}<ol class="log">{% for line in s.log %}<li>{{ line }}</li>{% endfor %}</ol>
+  {% else %}<span class="muted">暂无事件</span>{% endif %}
+</section>
+
+</main>
+</body>
+</html>
